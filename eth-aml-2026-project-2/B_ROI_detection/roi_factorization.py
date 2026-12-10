@@ -1,255 +1,225 @@
-"""ROI detection with a U-Net, using the raw frame + the sparse signal S_hat as input.
+"""Factorization stage of NN-MitralSeg (paper Section 2.1).
 
-Piece 5: UNet         -- the network (paper Appendix D)
-Piece 6: train_unet   -- training on expert ROI masks (1 inside the ROI rectangle, 0 outside)
-Piece 7: predict_roi  -- video -> S_hat -> U-Net -> one fixed-size ROI per video
+Piece 3: NeuMF            -- the model, Eq. (1)
+Piece 4: compute_sparse_signal -- trains NeuMF (Eq. 3) and the threshold net (Eq. 4), returns S_hat
 
-Helpers:
-    make_inputs   -- builds the U-Net input per frame: channel 0 = raw frame, channel 1 = S_hat
-    masks_to_roi  -- U-Net probability maps -> one ROI window (as in paper Appendix D)
-    crop_to_roi   -- cuts the ROI out of a video, for the valve-detection part
+NeuMF:
+    X_hat[n, t] = f_LD( u_gmf[n] * v_gmf[t] ,  u_mlp[n], v_mlp[t] )
 
-Videos arrive already preprocessed (and augmented, for training) from the preprocessing part.
-Split your data BY PATIENT into train / validation / test before calling train_unet.
+Each pixel n and each frame t gets two small embedding vectors:
+    GMF  vectors (size k)      -> multiplied element-wise (the "old" NMF-like part)
+    MLP  vectors (size k_mlp)  -> concatenated and passed through a small MLP (the non-linear part)
+The two results are concatenated and a final small network outputs X_hat in [0, 1].
+
+Hyperparameters follow Appendix C: k = 2, k_mlp = 1, 10 hidden units, softplus for
+non-negative embeddings, Gaussian embedding init with mean 0.5 and std 0.01, Xavier init.
 """
 
-import copy
+import math
 
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset
+import torch.nn.functional as F
 
-from roi_factorization import compute_sparse_signal
-
-
-# ======================================================================================
-# Piece 5: the network
-# ======================================================================================
-class ConvBlock(nn.Sequential):
-    """Two 3x3 convolutions, each followed by ReLU."""
-
-    def __init__(self, in_ch, out_ch):
-        super().__init__(
-            nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1), nn.ReLU(inplace=True),
-            nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1), nn.ReLU(inplace=True),
-        )
+from roi_video_matrix import video_to_matrix, matrix_to_video
 
 
-class UNet(nn.Module):
-    """U-Net as in Appendix D: 18 3x3 conv layers, 4 max-poolings, 2x2 up-convolutions,
-    and a final 1x1 convolution. Outputs logits; apply a sigmoid to get probabilities.
+def make_mlp(in_dim, hidden_dim, out_dim, n_layers, final_activation=None):
+    """Small fully connected network: n_layers Linear layers, ReLU in between.
 
-    Image height and width must be divisible by 16 (4 poolings of factor 2).
+    final_activation: None, nn.Sigmoid(), nn.Softplus(), ... applied after the last layer.
     """
+    layers = []
+    dim = in_dim
+    for _ in range(n_layers - 1):
+        layers += [nn.Linear(dim, hidden_dim), nn.ReLU()]
+        dim = hidden_dim
+    layers.append(nn.Linear(dim, out_dim))
+    if final_activation is not None:
+        layers.append(final_activation)
+    return nn.Sequential(*layers)
 
-    def __init__(self, in_channels=2, base_channels=16):
+
+class NeuMF(nn.Module):
+    """Neural matrix factorization of the echo matrix X (N pixels x T frames)."""
+
+    def __init__(self, n_pixels, n_frames, k=2, k_mlp=1, hidden_dim=10):
         super().__init__()
-        c = [base_channels * 2 ** i for i in range(5)]       # e.g. 16, 32, 64, 128, 256
+        self.k = k
 
-        # Encoder: 4 levels (8 conv layers), each followed by 2x2 max pooling
-        self.down = nn.ModuleList([ConvBlock(in_channels, c[0])] +
-                                  [ConvBlock(c[i], c[i + 1]) for i in range(3)])
-        self.pool = nn.MaxPool2d(2)
+        # --- Embeddings (one row per pixel / per frame) -------------------------
+        # We store "raw" values; softplus(raw) gives the non-negative embedding.
+        self.u_gmf = nn.Embedding(n_pixels, k)
+        self.v_gmf = nn.Embedding(n_frames, k)
+        self.u_mlp = nn.Embedding(n_pixels, k_mlp)
+        self.v_mlp = nn.Embedding(n_frames, k_mlp)
 
-        # Bottleneck (2 conv layers)
-        self.bottleneck = ConvBlock(c[3], c[4])
+        # --- Networks -------------------------------------------------------------
+        # MLP branch: [u_mlp, v_mlp] (2 * k_mlp numbers) -> hidden vector (hidden_dim)
+        self.mlp_branch = make_mlp(2 * k_mlp, hidden_dim, hidden_dim, n_layers=2,
+                                   final_activation=nn.ReLU())
+        # Output head: [gmf product (k), mlp output (hidden_dim)] -> X_hat in [0, 1]
+        self.head = make_mlp(k + hidden_dim, hidden_dim, 1, n_layers=3,
+                             final_activation=nn.Sigmoid())
 
-        # Decoder: 4 levels of up-convolution + conv block (8 conv layers)
-        self.up = nn.ModuleList([nn.ConvTranspose2d(c[i + 1], c[i], kernel_size=2, stride=2)
-                                 for i in reversed(range(4))])
-        self.dec = nn.ModuleList([ConvBlock(2 * c[i], c[i]) for i in reversed(range(4))])
+        self._init_weights()
 
-        # Output: 1x1 convolution to one channel (valve vs background)
-        self.out = nn.Conv2d(c[0], 1, kernel_size=1)
+    # ------------------------------------------------------------------------------
+    def _init_weights(self):
+        # Embeddings: we want softplus(raw) ~ N(0.5, 0.01), so we set raw to the
+        # inverse softplus of 0.5 (log(e^0.5 - 1) ~ -0.43) plus small Gaussian noise.
+        raw_mean = math.log(math.exp(0.5) - 1.0)
+        for emb in (self.u_gmf, self.v_gmf, self.u_mlp, self.v_mlp):
+            nn.init.normal_(emb.weight, mean=raw_mean, std=0.01)
+        # Linear layers: Xavier with gain 1, zero bias
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight, gain=1.0)
+                nn.init.zeros_(module.bias)
 
-    def forward(self, x):
-        skips = []
-        for block in self.down:
-            x = block(x)
-            skips.append(x)              # saved for the skip connection
-            x = self.pool(x)
-        x = self.bottleneck(x)
-        for up, dec, skip in zip(self.up, self.dec, reversed(skips)):
-            x = up(x)
-            x = dec(torch.cat([x, skip], dim=1))
-        return self.out(x).squeeze(1)    # (batch, H, W) logits
+    def embeddings(self, pixel_idx, frame_idx):
+        """Non-negative embeddings for a batch of (pixel, frame) pairs."""
+        return (F.softplus(self.u_gmf(pixel_idx)), F.softplus(self.v_gmf(frame_idx)),
+                F.softplus(self.u_mlp(pixel_idx)), F.softplus(self.v_mlp(frame_idx)))
 
+    def forward(self, pixel_idx, frame_idx):
+        """Predict X_hat[n, t] for a batch of indices.
 
-# ======================================================================================
-# Helper: build the U-Net inputs
-# ======================================================================================
-def make_inputs(video, S_video):
-    """Stack raw frames and S_hat frames as channels.
+        pixel_idx, frame_idx : LongTensor of shape (batch,)
+        returns              : FloatTensor of shape (batch,), values in [0, 1]
+        """
+        u_gmf, v_gmf, u_mlp, v_mlp = self.embeddings(pixel_idx, frame_idx)
 
-    video, S_video : arrays of shape (T, H, W), values in [0, 1]
-    returns        : float32 array of shape (T, 2, H, W)
-    """
-    video = np.asarray(video, dtype=np.float32)
-    if video.max() > 1.0:
-        video = video / 255.0
-    return np.stack([video, np.asarray(S_video, dtype=np.float32)], axis=1)
+        gmf_out = u_gmf * v_gmf                                       # (batch, k)
+        mlp_out = self.mlp_branch(torch.cat([u_mlp, v_mlp], dim=1))   # (batch, hidden)
+        x_hat = self.head(torch.cat([gmf_out, mlp_out], dim=1))       # (batch, 1)
+        return x_hat.squeeze(1)
 
+    def regularization(self, pixel_idx, frame_idx):
+        """Squared L2 norm of the embeddings in the batch: the beta-term of Eq. (3)."""
+        return sum((e ** 2).sum() for e in self.embeddings(pixel_idx, frame_idx))
 
-# ======================================================================================
-# Piece 6: training
-# ======================================================================================
-class _FrameDataset(Dataset):
-    """(input, mask) pairs, served as tensors."""
+    # Parameter groups for the alternating optimization of Eq. (3)
+    def embedding_parameters(self):
+        return [self.u_gmf.weight, self.v_gmf.weight, self.u_mlp.weight, self.v_mlp.weight]
 
-    def __init__(self, images, masks):
-        self.images = torch.from_numpy(images.astype(np.float32))   # (M, C, H, W)
-        self.masks = torch.from_numpy(masks.astype(np.float32))     # (M, H, W), values 0 or 1
-
-    def __len__(self):
-        return len(self.images)
-
-    def __getitem__(self, i):
-        return self.images[i], self.masks[i]
-
-
-def _dice(logits, masks, eps=1e-6):
-    pred = (torch.sigmoid(logits) > 0.5).float()
-    inter = (pred * masks).sum()
-    return ((2 * inter + eps) / (pred.sum() + masks.sum() + eps)).item()
+    def network_parameters(self):
+        return list(self.mlp_branch.parameters()) + list(self.head.parameters())
 
 
-def train_unet(train_images, train_masks, val_images, val_masks,
-               epochs=200, patience=15, batch_size=16, lr=1e-3, device="cpu", verbose=True):
-    """Train the U-Net with binary cross-entropy, Adam and early stopping (Appendix D).
-
-    train_images, val_images : arrays (M, C, H, W), e.g. from make_inputs
-                               (already augmented in preprocessing, if wanted)
-    train_masks,  val_masks  : arrays (M, H, W) with 1 = inside the expert ROI, 0 = outside
-    Returns the model with the weights of the best validation epoch.
-    """
-    train_loader = DataLoader(_FrameDataset(train_images, train_masks),
-                              batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(_FrameDataset(val_images, val_masks), batch_size=batch_size)
-
-    model = UNet(in_channels=train_images.shape[1]).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr, betas=(0.9, 0.999))
-    loss_fn = nn.BCEWithLogitsLoss()                     # sigmoid + binary cross-entropy
-
-    best_loss, best_state, bad_epochs = float("inf"), None, 0
-    for epoch in range(epochs):
-        # --- training
-        model.train()
-        for x, y in train_loader:
-            x, y = x.to(device), y.to(device)
-            optimizer.zero_grad()
-            loss = loss_fn(model(x), y)
-            loss.backward()
-            optimizer.step()
-
-        # --- validation
-        model.eval()
-        val_loss, val_dice = 0.0, 0.0
-        with torch.no_grad():
-            for x, y in val_loader:
-                x, y = x.to(device), y.to(device)
-                logits = model(x)
-                val_loss += loss_fn(logits, y).item() * len(x)
-                val_dice += _dice(logits, y) * len(x)
-        val_loss /= len(val_loader.dataset)
-        val_dice /= len(val_loader.dataset)
-        if verbose:
-            print(f"[U-Net] epoch {epoch + 1:3d}  val loss {val_loss:.4f}  val Dice {val_dice:.3f}")
-
-        # --- early stopping: keep the best weights, stop after `patience` bad epochs
-        if val_loss < best_loss:
-            best_loss, best_state, bad_epochs = val_loss, copy.deepcopy(model.state_dict()), 0
-        else:
-            bad_epochs += 1
-            if bad_epochs >= patience:
-                if verbose:
-                    print(f"Early stopping at epoch {epoch + 1}")
-                break
-
-    model.load_state_dict(best_state)
-    return model
-
-
-# ======================================================================================
-# Piece 7: inference -> one ROI per video
-# ======================================================================================
-def masks_to_roi(prob_maps, roi_size=(60, 80)):
-    """Turn per-frame ROI probability maps into one fixed-size window (paper Appendix D).
-
-    Average the maps over all frames, take the centre of mass of the average, and place a
-    window of fixed size roi_size = (height, width) around it, kept inside the image.
-
-    prob_maps : array (T, H, W) with values in [0, 1]
-    returns   : (top, left, height, width) in pixels
-    """
-    mean_map = prob_maps.mean(axis=0)
-    H, W = mean_map.shape
-    h, w = roi_size
-    total = mean_map.sum()
-    if total == 0:                                   # nothing detected: fall back to the centre
-        cy, cx = (H - 1) / 2, (W - 1) / 2
-    else:
-        rows, cols = np.indices(mean_map.shape)
-        cy, cx = (rows * mean_map).sum() / total, (cols * mean_map).sum() / total
-    top = int(np.clip(round(cy - h / 2), 0, H - h))
-    left = int(np.clip(round(cx - w / 2), 0, W - w))
-    return top, left, h, w
-
-
-def crop_to_roi(video, roi):
-    """Cut the ROI out of every frame: (T, H, W) -> (T, height, width)."""
-    top, left, h, w = roi
-    return video[:, top:top + h, left:left + w]
-
-
-def predict_roi(model, video, S_video=None, roi_size=(60, 80), device="cpu", batch_size=16):
-    """Detect the ROI of one video.
-
-    video   : array (T, H, W), already preprocessed
-    S_video : the sparse signal for this video; computed here if not given (slow)
-    returns : roi = (top, left, height, width), and the per-frame probability maps (T, H, W)
-    """
-    if S_video is None:
-        S_video, _, _ = compute_sparse_signal(video, device=device)
-    inputs = torch.from_numpy(make_inputs(video, S_video))
-
-    model.eval().to(device)
-    probs = []
+def _predict_all(model, n_pixels, n_frames, device, chunk=100_000):
+    """X_hat for every (pixel, frame) entry, returned as an (N, T) tensor."""
+    out = []
     with torch.no_grad():
-        for start in range(0, len(inputs), batch_size):
-            logits = model(inputs[start:start + batch_size].to(device))
-            probs.append(torch.sigmoid(logits).cpu().numpy())
-    prob_maps = np.concatenate(probs)
-    return masks_to_roi(prob_maps, roi_size), prob_maps
+        for start in range(0, n_pixels * n_frames, chunk):
+            idx = torch.arange(start, min(start + chunk, n_pixels * n_frames), device=device)
+            out.append(model(idx // n_frames, idx % n_frames))
+    return torch.cat(out).reshape(n_pixels, n_frames)
+
+
+def compute_sparse_signal(video, epochs=15, threshold_epochs=15, batch_size=10_000,
+                          lr=0.005, beta=0.1, lam=0.3, device="cpu", verbose=True):
+    """Piece 4: run the whole factorization stage on one video.
+
+    1. Train NeuMF to reconstruct X (Eq. 3), alternating network and embedding updates.
+    2. Train the threshold network on the remainder X - X_hat (Eq. 4), NeuMF frozen.
+    3. Return the sparse signal S_hat (and X_hat) as videos of shape (T, h, w).
+
+    Returns
+    -------
+    S_video, X_hat_video : np.ndarray, shape (T, h, w)
+    model                : the trained NeuMF (its frame embeddings are useful later)
+    """
+    # --- Data: video -> X (N x T), flattened so entry i = (pixel i // T, frame i % T)
+    X_np, frame_shape = video_to_matrix(video)
+    N, T = X_np.shape
+    X = torch.from_numpy(X_np).to(device)
+    x_flat = X.reshape(-1)
+    n_entries = N * T
+
+    # --- Step 1: NeuMF, Eq. (3) ----------------------------------------------------
+    model = NeuMF(N, T).to(device)
+    opt_net = torch.optim.Adam(model.network_parameters(), lr=lr)
+    opt_emb = torch.optim.Adam(model.embedding_parameters(), lr=lr)
+
+    def reconstruction_loss(idx):
+        p, f = idx // T, idx % T
+        err = ((x_flat[idx] - model(p, f)) ** 2).sum()
+        return (err + beta * model.regularization(p, f)) / len(idx)
+
+    for epoch in range(epochs):
+        perm = torch.randperm(n_entries, device=device)
+        total = 0.0
+        for start in range(0, n_entries, batch_size):
+            idx = perm[start:start + batch_size]
+            # (a) update the networks, embeddings frozen
+            opt_net.zero_grad()
+            reconstruction_loss(idx).backward()
+            opt_net.step()
+            # (b) update the embeddings, networks frozen
+            opt_emb.zero_grad()
+            loss = reconstruction_loss(idx)
+            loss.backward()
+            opt_emb.step()
+            total += loss.item() * len(idx)
+        if verbose:
+            print(f"[NeuMF]     epoch {epoch + 1:2d}/{epochs}  loss {total / n_entries:.5f}")
+
+    # --- Step 2: threshold network, Eq. (4) ----------------------------------------
+    X_hat = _predict_all(model, N, T, device)
+    residual = (X - X_hat).reshape(-1, 1)                      # each entry is one input
+
+    threshold_net = make_mlp(1, 10, 1, n_layers=3, final_activation=nn.Softplus()).to(device)
+    opt_thr = torch.optim.Adam(threshold_net.parameters(), lr=lr)
+
+    for epoch in range(threshold_epochs):
+        perm = torch.randperm(n_entries, device=device)
+        total = 0.0
+        for start in range(0, n_entries, batch_size):
+            r = residual[perm[start:start + batch_size]]
+            s = threshold_net(r)
+            loss = (((r - s) ** 2).sum() + lam * s.abs().sum()) / len(r)
+            opt_thr.zero_grad()
+            loss.backward()
+            opt_thr.step()
+            total += loss.item() * len(r)
+        if verbose:
+            print(f"[Threshold] epoch {epoch + 1:2d}/{threshold_epochs}  loss {total / n_entries:.5f}")
+
+    # --- Step 3: back to videos -------------------------------------------------------
+    with torch.no_grad():
+        S_hat = threshold_net(residual).reshape(N, T)
+    S_video = matrix_to_video(S_hat.cpu().numpy(), frame_shape)
+    X_hat_video = matrix_to_video(X_hat.cpu().numpy(), frame_shape)
+    return S_video, X_hat_video, model
 
 
 if __name__ == "__main__":
+    # Quick self-test with a tiny "video": 6 pixels x 4 frames
     torch.manual_seed(0)
-    rng = np.random.default_rng(0)
+    model = NeuMF(n_pixels=6, n_frames=4)
 
-    # Check 1: the U-Net keeps the image size and has 18 + 1 conv layers
-    model = UNet(in_channels=2)
-    out = model(torch.rand(3, 2, 64, 64))
-    assert out.shape == (3, 64, 64)
-    n_conv3 = sum(1 for m in model.modules() if isinstance(m, nn.Conv2d) and m.kernel_size == (3, 3))
-    print("3x3 conv layers:", n_conv3)
-    assert n_conv3 == 18
+    pixel_idx = torch.tensor([0, 1, 5, 3])
+    frame_idx = torch.tensor([0, 3, 2, 1])
+    x_hat = model(pixel_idx, frame_idx)
 
-    # Check 2: a tiny training run on random data with rectangular ROI masks (2 epochs)
-    images = rng.random((8, 2, 32, 32)).astype(np.float32)
-    masks = np.zeros((8, 32, 32), dtype=np.float32)
-    masks[:, 10:18, 12:24] = 1
-    model = train_unet(images[:6], masks[:6], images[6:], masks[6:],
-                       epochs=2, batch_size=4, verbose=False)
+    print("X_hat for 4 (pixel, frame) pairs:", x_hat.detach().numpy())
+    assert x_hat.shape == (4,)
+    assert ((x_hat >= 0) & (x_hat <= 1)).all()
 
-    # Check 3: masks_to_roi finds the centre of a known rectangle
-    roi = masks_to_roi(masks, roi_size=(8, 12))
-    print("ROI from the expert masks:", roi)
-    assert roi == (10, 12, 8, 12)
+    u_gmf = model.embeddings(pixel_idx, frame_idx)[0]
+    print("mean GMF pixel embedding (should be ~0.5):", u_gmf.mean().item())
+    assert (u_gmf >= 0).all()
 
-    # Check 4: predict_roi returns a window inside the image, and crop_to_roi its pixels
-    video, S_video = images[:, 0], images[:, 1]
-    roi, prob_maps = predict_roi(model, video, S_video, roi_size=(8, 12))
-    assert prob_maps.shape == (8, 32, 32)
-    assert crop_to_roi(video, roi).shape == (8, 8, 12)
+    n_emb = sum(p.numel() for p in model.embedding_parameters())
+    n_net = sum(p.numel() for p in model.network_parameters())
+    print(f"embedding parameters: {n_emb}, network parameters: {n_net}")
+
+    # Tiny end-to-end run of compute_sparse_signal on a random 8x8 video, 10 frames
+    video = np.random.rand(10, 8, 8).astype(np.float32)
+    S_video, X_hat_video, _ = compute_sparse_signal(video, epochs=2, threshold_epochs=2,
+                                                    batch_size=64, verbose=False)
+    assert S_video.shape == video.shape and X_hat_video.shape == video.shape
+    assert (S_video >= 0).all()
     print("All checks passed.")
