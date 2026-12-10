@@ -6,13 +6,14 @@ See ARCHITECTURE.md, "Valve U-Net input, step by step" and "The way back".
 Usage (from a notebook in eth-aml-2026-project-2/):
 
     import sys; sys.path += ["augmentation", "preprocessing", "B_ROI_detection", "valve"]
-    from valve_steps import frame_stack, crop_rect, crop_resize, paste_back, segment_video, remove_small_blobs
+    from valve_steps import frame_stack, crop_rect, crop_resize, paste_back, segment_video
 
 Settings that change the geometry (CROP_HW, MARGIN, JITTER) live here and nowhere else.
 N_FRAMES (1 frame or frames t-1, t, t+1 as input) is set in valve_unet.ipynb, cell 1, and stored in the weights
 (the model's input channels): segment_video reads it from the model, so the submission always matches training.
-Each run saves its weights and tuned settings (threshold, cleanup; valve_unet.ipynb, section 13) to
-data/valve_output/frames<N_FRAMES>/.
+Each run saves its weights to data/valve_output/frames<N_FRAMES>/valve_unet.pt.
+After the threshold, remove_small_blobs can remove small isolated spots (MIN_FRAC in submission.ipynb, 0 = off).
+Keeping only the 2 largest patches was dropped: it lowered the Kaggle score (0.484 vs 0.505, 10 Dec).
 """
 
 import numpy as np
@@ -25,7 +26,7 @@ from preprocessing import normalise, prepare_full_size
 CROP_HW = (160, 224)   # valve U-Net input (height, width)
 MARGIN = 0.2           # added on each side of the box
 JITTER = 0.1           # training only: box moved / resized by up to ±10%
-THRESHOLD = 0.5        # default; the tuned value is in data/valve_output/frames<N>/settings.json
+THRESHOLD = 0.5        # P(valve) > THRESHOLD -> valve
 
 
 def frame_stack(video, t, n_frames):
@@ -113,7 +114,7 @@ def segment_video(model, item, box, batch_size=16):
 def remove_small_blobs(mask, min_frac):
     """Keep the connected regions of a 2-D 0/1 mask that are at least min_frac × the largest one.
 
-    Removes isolated spots without shrinking the valve (unlike erosion). min_frac = 0 keeps everything.
+    Removes small isolated spots without shrinking the valve (unlike erosion). min_frac = 0 keeps everything.
     """
     mask = np.asarray(mask, dtype=bool)
     if min_frac <= 0 or not mask.any():
@@ -122,25 +123,3 @@ def remove_small_blobs(mask, min_frac):
     sizes = np.bincount(labels.ravel())[1:]
     keep = np.flatnonzero(sizes >= min_frac * sizes.max()) + 1
     return np.isin(labels, keep)
-
-
-def keep_largest_patches(mask, max_patches):
-    """Keep only the max_patches largest connected regions of a 2-D 0/1 mask (0 keeps everything).
-
-    The mitral valve has 2 leaflets, and every expert label has 1 or 2 pieces, so max_patches = 2 removes separate
-    false patches (chordae, papillary muscle, wall) even when the model is confident about them.
-    """
-    mask = np.asarray(mask, dtype=bool)
-    if max_patches <= 0:
-        return mask
-    labels, n = ndimage.label(mask, structure=np.ones((3, 3)))       # 8-connected regions
-    if n <= max_patches:
-        return mask
-    sizes = np.bincount(labels.ravel())[1:]
-    return np.isin(labels, np.argsort(sizes)[::-1][:max_patches] + 1)
-
-
-def postprocess(mask, min_frac=0.0, max_patches=0):
-    """The cleanup after the threshold, per frame: remove small spots, then keep the largest patches.
-    The values come from settings.json (valve_unet.ipynb, section 13); 0 switches a step off."""
-    return keep_largest_patches(remove_small_blobs(mask, min_frac), max_patches)

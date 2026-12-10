@@ -154,10 +154,9 @@ One item is one labelled frame `t` of one video (`t` in `item["frames"]`). `Valv
 |---|---|---|
 | 1. Probabilities | `torch.sigmoid(logits)` | One `(160, 224)` map per frame |
 | 2. Paste back | `paste_back(prob, rect, cone)` (`valve_steps.py`) | Resize the map to the crop's `(height, width)` with bilinear, write it at `(top, left)` into an all-zero `(H, W)` map, multiply by the cone. It exactly undoes `crop_rect` + `crop_resize`. |
-| 3. Threshold | | 0.5 to start, then tuned between 0.3 and 0.7 on validation |
-| 4. Cleanup | `postprocess(mask, min_frac, max_patches)` (`valve_steps.py`) | Per frame: remove spots smaller than `min_frac` × the largest region, then keep only the `max_patches` largest regions (2 = the 2 leaflets; removes separate false patches even when the model is confident). Both chosen on validation in `valve_unet.ipynb`, section 13, saved to `settings.json`; 0 = off. A higher threshold doesn't help: the false patches are as confident as the valve (measured 10 Dec) |
-| 5. Score (validation) | `evaluate` (`valve_unet.ipynb`, section 8) | IoU per labelled frame at the original size, then the median over all labelled frames of the held-out videos |
-| 5. Encode (test) | `run_length_encode` (`submission.ipynb`) | Stack into `(H, W, T)`, flatten, run-length encode, write `id,value` rows (see *Submission* in the [shared conventions](#shared-conventions-everyone-uses-these)) |
+| 3. Threshold | `THRESHOLD` (`valve_steps.py`) | 0.5. Higher or lower made the held-out score worse (measured 10 Dec, 0.3 to 0.9) |
+| 4. Score (validation) | `evaluate` (`valve_unet.ipynb`, section 8) | IoU per labelled frame at the original size, then the median over all labelled frames of the held-out videos |
+| 4. Encode (test) | `run_length_encode` (`submission.ipynb`) | Stack into `(H, W, T)`, flatten, run-length encode, write `id,value` rows (see *Submission* in the [shared conventions](#shared-conventions-everyone-uses-these)) |
 
 ## Look at samples before training
 
@@ -258,10 +257,9 @@ flowchart TD
 
     subgraph S3["Step 3: way back (processing)"]
         M1["paste_back: resize the map to the crop's size<br/>write it into an all-zero H×W map, × cone"]
-        M2["Stack into H×W×T, threshold (tuned on validation, 0.3–0.7)"]
-        M3["Optional cleanup: remove small blobs<br/>only if it raised the validation score"]
+        M2["Stack into H×W×T, threshold 0.5<br/>no cleanup: removing patches lowered Kaggle"]
         M4["Flatten in (H, W, T) order: index = (h·W + w)·T + t<br/>run-length encode<br/>one CSV row per run: id = name_i, value = [start, length]"]
-        M1 --> M2 --> M3 --> M4
+        M1 --> M2 --> M4
     end
 
     TV --> A1
@@ -272,7 +270,7 @@ flowchart TD
     classDef proc fill:#dbe7fb,stroke:#4a6fd1,color:#000
     classDef box fill:#d9f2e3,stroke:#3a9a5b,color:#000
     classDef unet fill:#ece0f8,stroke:#8a5cc2,color:#000
-    class PR,M1,M2,M3,M4 proc
+    class PR,M1,M2,M4 proc
     class A1,A2,A3,A4,A5,C1 box
     class C2 unet
 ```
@@ -377,13 +375,13 @@ The box U-Net uses plain BCE: the box covers 6–10% of the image, which isn't v
 **Before the first submission**
 
 - [x] Part 3: run `pipeline.ipynb` to write `data/roi_output/rois.json`
-- [x] `submission.ipynb`: every frame of the 20 test videos, threshold and cleanup from `settings.json`, CSV checked against `sample.csv`
+- [x] `submission.ipynb`: every frame of the 20 test videos, threshold 0.5, CSV checked against `sample.csv`
 - [x] Submitted the 1-frame model: **Kaggle public 0.505** (local validation 0.51, test 0.55)
 
 **Experiments (one run + one Kaggle submission each, 5 folds dropped for time)**
 
-- [ ] Keep the 2 largest patches (`max_patches = 2`, no retraining): held-out validation median 0.511 → 0.549, test 0.552 → 0.547; run section 13, then `submission.ipynb`, and submit
-- [ ] `N_FRAMES = 3`: frames t−1, t, t+1 as input
+- [x] Cleanup after the threshold (keep the 2 largest patches + remove spots < 10%, chosen on 9 validation frames): **Kaggle 0.484 vs 0.505 without → removed.** It also deletes real valve pieces. A higher threshold doesn't help either: the false patches are as confident as the valve. False patches have to be fixed by the model (3 frames, Dice)
+- [ ] `N_FRAMES = 3`: frames t−1, t, t+1 as input. Trained: best epoch 15, held-out validation 0.515 (1 frame: 0.511), test 0.568 (1 frame: 0.552). Kaggle: to submit (`data/valve_output/frames3/`)
 - [ ] BCE + soft Dice instead of BCE
 - [ ] Final model: the best version retrained on all 65 videos for a fixed number of epochs (its best epoch)
 
@@ -404,7 +402,7 @@ The box U-Net uses plain BCE: the box covers 6–10% of the image, which isn't v
 - Everything the notebooks generate is under the git-ignored `data/`, so each person regenerates it from their own `train.pkl` and `test.pkl`:
   - `data/processed/`: the ROI exports from `preProcessing.ipynb` (about 1.4 GB) and `manifest.json`
   - `data/roi_output/`: `rois.json`, `unet_roi.pt`, the cached motion signals in `sparse/` and the crops in `crops/`, from `pipeline.ipynb`
-  - `data/valve_output/frames<N>/`, one folder per `N_FRAMES` setting: `valve_unet.pt` (the best weights) and `settings.json` (threshold and cleanup, tuned on validation), from `valve_unet.ipynb`; `submission.csv`, from `submission.ipynb`
+  - `data/valve_output/frames<N>/`, one folder per `N_FRAMES` setting: `valve_unet.pt` (the best weights), from `valve_unet.ipynb`; `submission.csv`, from `submission.ipynb`
 - Clear notebook outputs before committing. Embedded videos made `task3.ipynb` 40 MB.
 - Read papers for ideas, but don't copy code from their repositories, e.g. `lucori/NN-MitralSeg` (it also contains EchoNet labels, which count as external data).
 
