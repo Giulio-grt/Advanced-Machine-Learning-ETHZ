@@ -28,7 +28,7 @@
 | **1. Data augmentation** | Random transforms of a **full frame** and its masks, applied on the fly during training, **before any crop**. Used by both U-Nets. | `augmentation/augment.py`, checks in `augmentation/augment.ipynb` | `augment(frame, *masks)`: a 0–1 frame and any number of masks in, the same random transform applied to all of them out. `rect_mask(box)`: the augmented box turned back into an axis-aligned rectangle. | Done |
 | **2. Data processing** | Prepare the raw frames (see [Data processing](#data-processing)): cone mask, frames in 0–1, each video's mean/std, and `normalise`, applied right before the U-Nets. The way back: paste predictions back to the original size, threshold, score, encode the submission. Plus the shared `folds.csv`. | `preprocessing/preprocessing.py`, `preprocessing/preProcessing.ipynb` | `normalise(frame, stats, cone_mask)`; the 256×256 exports for the ROI U-Net; `folds.csv`, `paste_back`, `median_iou` and the submission writer | Input side done. `folds.csv`, way back and metric to do |
 | **3. Boxing the ROI** | ROI U-Net that finds one rectangle around the valve per video, on any video. | `pipeline.ipynb`, `B_ROI_detection/` | `data/roi_output/rois.json`: one box per video (see *Box format* in the [shared conventions](#shared-conventions-everyone-uses-these)). The `UNet` class in `B_ROI_detection/roi_unet.py`. | Code done. Not yet on the shared folds |
-| **Then: valve U-Net** | Cuts its own 160×224 crops from the full-size frames ([step by step](#valve-u-net-input-step-by-step)), trains on them and predicts the valve on every frame. Runs the loss comparison and validation. | `valve_unet.ipynb` | Valve probability maps for every frame | Input piping and review figure written, training to do |
+| **Then: valve U-Net** | Cuts its own 160×224 crops from the full-size frames ([step by step](#valve-u-net-input-step-by-step)), trains on them and predicts the valve on every frame. Runs the loss comparison and validation. | `valve_unet.ipynb` (training, validation), `submission.ipynb` (test), shared steps in `valve/valve_steps.py` | Valve probability maps for every frame, `submission.csv` | First run trained (test median IoU 0.55), submission notebook ready |
 
 - **The valve U-Net reuses `UNet` from `roi_unet.py`**, with 1 input channel, its own input size and its own target.
 - **Part 3 hands over only the rectangle. The valve U-Net cuts its own crops.** In training the crop comes from the *augmented* true box, which only exists inside the valve U-Net's data loader. So `box_from_mask`, the ±10% jitter, the 20% margin and the crop are part of the valve input piping. Don't use `data/roi_output/crops/`: those crops have no margin and can't be augmented.
@@ -131,17 +131,17 @@ flowchart LR
 
 ## Valve U-Net input, step by step
 
-One item is one labelled frame `t` of one video (`t` in `item["frames"]`). Functions marked *valve notebook* are in `valve_unet.ipynb`. The others are in the files named.
+One item is one labelled frame `t` of one video (`t` in `item["frames"]`). `ValveCrops` (*valve notebook*) is in `valve_unet.ipynb`. The crop and paste-back steps are in `valve/valve_steps.py`, shared by `valve_unet.ipynb` and `submission.ipynb`, so the submission crops exactly like training and validation. `CROP_HW`, `MARGIN` and `JITTER` are set there and nowhere else.
 
 | # | Step | Function (where) | Output | Exact rule |
 |---|---|---|---|---|
 | 1 | Processing | `prepare_full_size(item)` (`preprocessing.py`) | `cone` `(H, W)`, `stats` | Once per video, when the dataset is built. Formulas in the [shared conventions](#shared-conventions-everyone-uses-these). |
 | 2 | Load the frame | `ValveCrops.sample(i)` (*valve notebook*) | `frame`, `valve`, `box`, `cone`, each `(1, H, W)` float32 | `frame = video[:, :, t] / 255`, `valve = label[:, :, t]`, `box = item["box"]`. Videos stay uint8 in memory: one frame is converted at a time. |
 | 3 | Augmentation, training only | `augment(frame, valve, box, cone)` (`augment.py`) | Same shapes | One random transform for all four. 10% of calls return them untouched. |
-| 4 | Box | `box_from_mask(box)` (*valve notebook*) | `(top, left, height, width)` | The axis-aligned rectangle around the box mask: the one `rect_mask` would fill. Validation and test: `rois.json[name]` instead. |
-| 5 | Jitter, training only | `jitter_box(box)` (*valve notebook*) | `(top, left, height, width)`, floats | Centre moved by up to ±10% of the box height (vertically) and of its width (horizontally). Height and width each multiplied by 0.9–1.1. Four independent uniform draws. |
-| 6 | Margin | `crop_rect(box, (H, W))` (*valve notebook*) | `rect` = `(top, left, height, width)`, whole pixels | 20% of the box height added above and below, 20% of its width left and right, rounded, then clipped to the frame. Keep `rect`: the way back needs it. |
-| 7 | Crop and resize | `crop_resize(x, rect, mode)` (*valve notebook*) | `(1, 160, 224)` each | Frame: bilinear with antialiasing. Valve and cone: nearest, so they stay 0/1. A clipped `rect` gets slightly stretched; the way back undoes it. |
+| 4 | Box | `box_from_mask(box)` (`valve_steps.py`) | `(top, left, height, width)` | The axis-aligned rectangle around the box mask: the one `rect_mask` would fill. Validation and test: `rois.json[name]` instead. |
+| 5 | Jitter, training only | `jitter_box(box)` (`valve_steps.py`) | `(top, left, height, width)`, floats | Centre moved by up to ±10% of the box height (vertically) and of its width (horizontally). Height and width each multiplied by 0.9–1.1. Four independent uniform draws. |
+| 6 | Margin | `crop_rect(box, (H, W))` (`valve_steps.py`) | `rect` = `(top, left, height, width)`, whole pixels | 20% of the box height added above and below, 20% of its width left and right, rounded, then clipped to the frame. Keep `rect`: the way back needs it. |
+| 7 | Crop and resize | `crop_resize(x, rect, mode)` (`valve_steps.py`) | `(1, 160, 224)` each | Frame: bilinear with antialiasing. Valve and cone: nearest, so they stay 0/1. A clipped `rect` gets slightly stretched; the way back undoes it. |
 | 8 | Normalise | `normalise(frame_crop, stats, cone_crop)` (`preprocessing.py`) | `x` `(1, 160, 224)` | `(x − mean) / std`, 0 outside the cone. The valve crop is the target `y`. |
 | 9 | Batch | `DataLoader(ValveCrops(items, train=True, repeats=10), batch_size=16, shuffle=True)` | `x` and `y`, `(16, 1, 160, 224)` | `repeats=10`: every labelled frame 10× per epoch, a different version each time (1,950 items for all 65 videos). |
 | 10 | U-Net and loss | `UNet(in_channels=1, base_channels=32)` (`roi_unet.py`) | Logits `(16, 160, 224)` | `BCEWithLogitsLoss()(logits, y[:, 0])`: the class drops the channel dimension. |
@@ -153,10 +153,11 @@ One item is one labelled frame `t` of one video (`t` in `item["frames"]`). Funct
 | Step | Function | Exact rule |
 |---|---|---|
 | 1. Probabilities | `torch.sigmoid(logits)` | One `(160, 224)` map per frame |
-| 2. Paste back | `paste_back(prob, rect, cone)` (part 2, to write) | Resize the map to the crop's `(height, width)` with bilinear, write it at `(top, left)` into an all-zero `(H, W)` map, multiply by the cone. It exactly undoes `crop_rect` + `crop_resize`. |
+| 2. Paste back | `paste_back(prob, rect, cone)` (`valve_steps.py`) | Resize the map to the crop's `(height, width)` with bilinear, write it at `(top, left)` into an all-zero `(H, W)` map, multiply by the cone. It exactly undoes `crop_rect` + `crop_resize`. |
 | 3. Threshold | | 0.5 to start, then tuned between 0.3 and 0.7 on validation |
-| 4. Score (validation) | `median_iou` (part 2, to write) | IoU per labelled frame at the original size, then the median over all labelled frames of the held-out videos |
-| 4. Encode (test) | Submission writer (part 2, to write) | Stack into `(H, W, T)`, flatten, run-length encode, write `id,value` rows (see *Submission* in the [shared conventions](#shared-conventions-everyone-uses-these)) |
+| 4. Cleanup | `remove_small_blobs(mask, min_frac)` (`valve_steps.py`) | Per frame, keep the connected regions at least `min_frac` × the largest one: removes isolated spots without shrinking the valve. `min_frac` chosen on validation (`valve_unet.ipynb`, section 13), 0 = off |
+| 5. Score (validation) | `evaluate` (`valve_unet.ipynb`, section 8) | IoU per labelled frame at the original size, then the median over all labelled frames of the held-out videos |
+| 5. Encode (test) | `run_length_encode` (`submission.ipynb`) | Stack into `(H, W, T)`, flatten, run-length encode, write `id,value` rows (see *Submission* in the [shared conventions](#shared-conventions-everyone-uses-these)) |
 
 ## Look at samples before training
 
@@ -363,18 +364,24 @@ The box U-Net uses plain BCE: the box covers 6–10% of the image, which isn't v
 
 ## To do and timeline
 
-**Now: look at samples.** Run `valve_unet.ipynb`, i.e. the [valve input piping](#valve-u-net-input-step-by-step) and the [sample check](#look-at-samples-before-training). Nothing else is needed for it.
+**Done (10 Dec):** the valve input piping and the [sample check](#look-at-samples-before-training) (`valve_unet.ipynb`, sections 1–5); `rois.json` from `pipeline.ipynb`, with the valve 100% inside the ROI crop on all 19 expert videos (section 6).
 
-**Before training the valve U-Net**
+**First training run (`valve_unet.ipynb`, sections 7–11)**
 
-- [ ] Part 2: `folds.csv` (`name,fold`: 19 expert videos, 5 folds)
-- [ ] Part 2: `paste_back` and `median_iou` ([the way back](#the-way-back))
-- [ ] Valve U-Net: training loop (Adam 1e-3, batch 16, early stopping on the validation median IoU), over the 5 folds
+- [x] Split: the same 3 validation and 3 test expert videos as `pipeline.ipynb` (seed 0), so their ROI boxes are honest
+- [x] `paste_back` and the median IoU score, in `valve_unet.ipynb` ([the way back](#the-way-back))
+- [x] Training loop: Adam 1e-3, batch 16, BCE, early stopping on the validation median IoU, best weights saved to `data/valve_output/valve_unet.pt`
+- [x] Run it: stopped at epoch 36, best epoch 26, validation median IoU 0.511, **test median IoU 0.552** (9 frames, so roughly ±0.05)
+
+**Then**
+
+- [ ] Part 2: `folds.csv` (`name,fold`: 19 expert videos, 5 folds), and the valve U-Net trained over the 5 folds
 
 **Before the first submission**
 
-- [ ] Part 3: run `pipeline.ipynb` to write `data/roi_output/rois.json`
-- [ ] Part 2: the submission writer, checked against `data/sample.csv`
+- [x] Part 3: run `pipeline.ipynb` to write `data/roi_output/rois.json`
+- [x] `submission.ipynb`: every frame of the 20 test videos, threshold and cleanup from `settings.json`, CSV checked against `sample.csv`
+- [ ] Run `valve_unet.ipynb` section 13, then `submission.ipynb`, and upload `data/valve_output/submission.csv` to Kaggle
 
 **For honest validation scores**
 
@@ -397,6 +404,7 @@ The box U-Net uses plain BCE: the box covers 6–10% of the image, which isn't v
 - Everything the notebooks generate is under the git-ignored `data/`, so each person regenerates it from their own `train.pkl` and `test.pkl`:
   - `data/processed/`: the ROI exports from `preProcessing.ipynb` (about 1.4 GB) and `manifest.json`
   - `data/roi_output/`: `rois.json`, `unet_roi.pt`, the cached motion signals in `sparse/` and the crops in `crops/`, from `pipeline.ipynb`
+  - `data/valve_output/`: `valve_unet.pt` (the best valve U-Net weights) and `settings.json` (threshold and cleanup, tuned on validation), from `valve_unet.ipynb`; `submission.csv`, from `submission.ipynb`
 - Clear notebook outputs before committing. Embedded videos made `task3.ipynb` 40 MB.
 - Read papers for ideas, but don't copy code from their repositories, e.g. `lucori/NN-MitralSeg` (it also contains EchoNet labels, which count as external data).
 
