@@ -1,9 +1,12 @@
 """Chargement des exports ROI et normalisation commune aux deux U-Nets.
 
-Depuis un notebook lancé dans le dossier du projet :
+Depuis un notebook dans un dossier voisin (comme augmentation/) :
 
+    import sys; sys.path.append("../preprocessing")
     from preprocessing import load_preprocessed_data, normalise
-    train_roi_data = load_preprocessed_data("data/processed/train_roi.pkl.gz")
+    train_roi_data = load_preprocessed_data("../data/processed/train_roi.pkl.gz")
+
+Depuis le dossier du projet, enlever les "../".
 
 Les images exportées sont en float32 [0, 1], au format (H, W, T).
 Pour le modèle, extraire une frame et ajouter le canal : (1, H, W).
