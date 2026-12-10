@@ -219,7 +219,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-eth-aml-2026-project-2/data/*.pkl
+eth-aml-2026-project-2/data/
 
 eth-aml-2026-project-2/papers/*.pdf
 *.pt
