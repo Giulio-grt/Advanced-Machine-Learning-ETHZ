@@ -25,9 +25,9 @@
 
 | Part | Job | Hands over |
 |---|---|---|
-| **1. Data augmentation** | Random transforms of a frame and its mask, applied on the fly during training. Used by both the box model and the valve U-Net. | A function / `Dataset` wrapper: (frame, mask) in, randomly transformed (frame, mask) out |
-| **2. Data processing** | Clean and normalise the raw frames (see [Data processing](#data-processing)). Also the way back out: paste predictions back to the original size, threshold, encode the submission. Plus the shared `folds.csv` and `median_iou`. | Processed frames + cone mask per video; the submission writer; the metric |
-| **3. Boxing the ROI** | Box U-Net that finds the region of interest on any video, turns it into one rectangle per video, and crops frames to it. | A rectangle per video, and 160×224 crops |
+| **1. Data augmentation** | Random transforms of a **full frame** and its masks, applied on the fly during training, **before any crop**. Used by both the box model and the valve U-Net. | `augment(frame, *masks)`: a 0–1 frame and any number of masks in, the same random transform applied to all of them out. `rect_mask(box)`: the augmented box turned back into an axis-aligned rectangle. |
+| **2. Data processing** | Prepare the raw frames (see [Data processing](#data-processing)): cone mask, frames in 0–1, each video's brightness statistics, and `normalise`, applied right before the U-Nets. Also the way back out: paste predictions back to the original size, threshold, encode the submission. Plus the shared `folds.csv` and `median_iou`. | 0–1 frames + cone mask + mean/std per video; `normalise`; the submission writer; the metric |
+| **3. Boxing the ROI** | Box U-Net that finds the region of interest on any video, turns it into one rectangle per video, and crops frames to it. Also `box_from_mask`: the rectangle around an augmented box mask, used to crop augmented training frames. Sets the ±10% crop jitter from the box detector's measured errors (see [Training](#1-training-detail)). | A rectangle per video, `box_from_mask`, and 160×224 crops |
 | **Then: valve U-Net on the box** | Same U-Net code as the box model, trained on the crops to predict the valve. Run the loss comparison and validation. | Valve probability maps for every frame |
 
 - **Part 3 writes a U-Net anyway** (the box detector), so the valve U-Net reuses that class with a different input size and target.
@@ -39,35 +39,53 @@
 ```mermaid
 flowchart LR
     RAW["Raw video<br/>H×W×T, uint8"]
-    P1["2 · PROCESSING<br/>cone mask, normalise"]
-    BX["3 · BOXING<br/>find ROI, crop, resize to 160×224"]
-    AUG["1 · AUGMENTATION<br/>random transforms<br/>TRAINING ONLY"]
+    P1["2 · PROCESSING<br/>cone mask, frames in 0–1,<br/>video mean/std"]
+    AUG["1 · AUGMENTATION<br/>full frame + valve mask + box mask<br/>TRAINING ONLY"]
+    BX["3 · BOXING<br/>box (true in training, predicted in test)<br/>crop, resize to 160×224"]
+    NORM["2 · PROCESSING<br/>normalise with the video's mean/std"]
     UN["VALVE U-NET<br/>P(valve) per pixel"]
     P2["2 · PROCESSING, way back<br/>paste back, threshold, encode"]
 
-    RAW --> P1 --> BX
-    BX -- "training" --> AUG --> UN
-    BX -. "validation / test: no augmentation" .-> UN
-    UN --> P2
+    RAW --> P1
+    P1 -- "training" --> AUG --> BX
+    P1 -. "validation / test: no augmentation" .-> BX
+    BX --> NORM --> UN --> P2
 
     classDef proc fill:#dbe7fb,stroke:#4a6fd1,color:#000
     classDef box fill:#d9f2e3,stroke:#3a9a5b,color:#000
     classDef aug fill:#fde7cf,stroke:#d98a2b,color:#000
     classDef unet fill:#ece0f8,stroke:#8a5cc2,color:#000
-    class P1,P2 proc
+    class P1,P2,NORM proc
     class BX box
     class AUG aug
     class UN unet
 ```
 
-1. **Processing comes first**, on every frame of every video (train, validation, test), always the same way. Nothing in it is random.
-2. **Boxing comes second.** In training it crops with the true box, randomly moved by ±10%; in validation and test with the predicted box.
-3. **Augmentation comes last, right before the U-Net, and only in training.** Each time a frame is loaded it gets a fresh random transform.
-4. **After the U-Net, processing runs backwards:** paste the crop prediction back into the original frame size, threshold, flatten, encode.
+1. **Processing comes first**, on every frame of every video (train, validation, test), always the same way. Nothing in it is random. It finds the cone, keeps the frames in 0–1 and computes each video's mean and std. **It doesn't normalise yet.**
+2. **Augmentation comes second, on the full 0–1 frame, and only in training.** The frame, its valve mask and its box mask all get the same random transform, a fresh one each time the frame is loaded.
+3. **Boxing comes third.**
+   - In training: the rectangle around the *augmented* true box mask, plus the 20% margin, randomly moved and resized by ±10%.
+   - In validation and test: the predicted box.
+   - Then crop and resize to 160×224.
+4. **Normalisation comes last, right before the U-Net**, with the video's mean and std, in training, validation and test alike.
+5. **After the U-Net, processing runs backwards:** paste the crop prediction back into the original frame size, threshold, flatten, encode.
+
+The box model has no crop. Its order is: processing, resize to 256×256, augmentation (frame + box mask), box mask turned back into a rectangle (`rect_mask`), normalisation, box U-Net.
+
+### Why normalise after augmentation
+
+- **Brightness augmentations have to act on real intensities.** On normalised frames the average is 0 and the dark blood pool is negative. Multiplying by a gain would then make dark parts darker *and* bright parts brighter, which changes contrast instead of brightness.
+- **Normalising afterwards is just as cheap:** it's `(frame − mean) / std` with the video's statistics from processing.
+
+### Why augment before cropping
+
+- **Rotating, shifting or zooming a small crop pulls in empty black corners and edges.** Test crops never look like that, because they are always cut from real frames with real tissue all around.
+- **Augmenting the full frame first** means the crop is always filled with real image.
+- **The box moves along with the frame**, so after augmentation the crop would still be perfectly centred on the valve. The ±10% jitter after augmentation is what teaches the model to cope with an imperfect predicted box, so it stays.
 
 ### Why augmentation isn't applied to everything
 
-- **In training it is applied to everything:** every frame the box model sees (all 9,869) and every crop the valve U-Net sees (all 195), with a new random version each epoch.
+- **In training it is applied to everything:** every frame the box model sees (the 195 labelled frames + every 5th unlabelled frame = 2,141) and every labelled frame the valve U-Net trains on (all 195), with a new random version each epoch.
 - **Not in validation:** the score has to measure real frames, the way Kaggle will. Rotated or stretched frames would give a different, meaningless number.
 - **Not in test:** Kaggle scores pixel positions in the original frame. A prediction made on a rotated frame no longer lines up with those pixels unless the rotation is undone exactly, and it gains nothing for a first version.
 - **Not on unlabelled frames for the valve U-Net:** they have no mask, so there is nothing to train against, augmented or not.
@@ -76,11 +94,12 @@ flowchart LR
 
 | What | Value |
 |---|---|
-| Processing output | Frames as float32 at the **original** size, normalised per video using only pixels inside the cone, 0 outside the cone. Plus a cone mask `(H, W)` per video. |
-| Box model input | Processed full frame resized to **256×256** |
-| Valve model input | Processed frame cropped to the box + 20% margin on each side, resized to **160×224** (height × width) |
+| Processing output | Frames as float32 in **0–1** at the **original** size, 0 outside the cone. Plus a cone mask `(H, W)` and the mean and std (inside the cone) per video. |
+| Normalisation | `normalise(frame, stats)` = `(frame − mean) / std` with the video's statistics, applied **after** augmentation and cropping, right before the U-Net, in training, validation and test alike |
+| Box model input | Full frame resized to **256×256** (augmented in training), then normalised |
+| Valve model input | Frame cropped to the box + 20% margin on each side, resized to **160×224** (height × width), then normalised |
 | Tensor format | Frames `(C, H, W)` float32, masks `(1, H, W)` with values 0/1 |
-| Validation split | `folds.csv`: the 19 expert videos in 5 folds. Amateur videos are always in training. Always split by video, never by frame. |
+| Validation split | `folds.csv`: the 19 expert videos in 5 folds. Amateur videos are always in training. Always split by video, never by frame. **Both U-Nets hold out the same videos:** if the box U-Net trained on a validation video, its boxes there would be too good and the valve score too optimistic. |
 | Metric | `median_iou`: IoU per labelled frame at the **original** resolution (after pasting the crop back), then the median over all labelled frames of the held-out videos |
 | Submission | Mask of shape `(H, W, T)`, flattened in that order (position `(h·W + w)·T + t`), then run-length encoded as `[start, length]` |
 
@@ -91,7 +110,7 @@ flowchart LR
 **What processing does**
 
 1. **Cone mask per video:** pixels that are non-zero in at least one frame. Everything else is never part of the heart.
-2. **Normalise brightness per video**, computing mean and standard deviation only from pixels *inside* the cone. Videos differ in brightness and gain, and the black 40% would distort the statistics. Set the outside to 0.
+2. **Brightness statistics per video:** mean and standard deviation computed only from pixels *inside* the cone. Videos differ in brightness and gain, and the black 40% would distort the statistics. Frames stay in 0–1 with the outside set to 0. `normalise` uses these statistics later, after augmentation (see [Why normalise after augmentation](#why-normalise-after-augmentation)).
 3. **Optional, keep only if validation improves:** histogram equalisation (suggested in the course slides) and light speckle smoothing.
 4. **Way back out:** paste each crop prediction back into a full-size zero map at the box position, set everything outside the cone to 0, threshold, flatten in `(H, W, T)` order, run-length encode.
 
@@ -106,27 +125,29 @@ flowchart LR
 ```mermaid
 flowchart TD
     D["train.pkl<br/>65 videos: 46 amateur (112×112) + 19 expert (full res)"]
-    F["folds.csv<br/>19 expert videos split into 5 folds<br/>amateur videos always in training"]
+    F["folds.csv<br/>19 expert videos split into 5 folds<br/>amateur videos always in training<br/>same held-out videos for both U-Nets"]
     D --> F
 
     subgraph BOXT["Box detector training"]
-        B1["Every frame of every training video<br/>9,869 frames: the box is the same for the whole video"]
-        B2["PROCESSING<br/>cone mask, normalise per video"]
+        B1["Labelled frames + every 5th unlabelled frame<br/>2,141 frames: the box is the same for the whole video"]
+        B2["PROCESSING<br/>cone mask, frames in 0–1, video mean/std"]
         B3["BOXING<br/>resize full frame to 256×256"]
-        B4["AUGMENTATION<br/>same transform on frame + box mask"]
+        B4["AUGMENTATION<br/>same transform on frame + box mask<br/>then box back to a rectangle (rect_mask)"]
+        B7["PROCESSING<br/>normalise with the video's mean/std"]
         B5["Box U-Net<br/>output 1×256×256, each pixel = P(inside box)"]
-        B6["Loss: BCE against the true box mask"]
-        B1 --> B2 --> B3 --> B4 --> B5 --> B6
+        B6["Loss: BCE against the rectangle box mask"]
+        B1 --> B2 --> B3 --> B4 --> B7 --> B5 --> B6
     end
 
     subgraph VALVET["Valve U-Net training"]
         V1["Only the labelled frames<br/>3 per video = 195 frames"]
-        V2["PROCESSING<br/>cone mask, normalise per video"]
-        V3["BOXING<br/>crop around the TRUE box, +20% margin,<br/>randomly moved/resized ±10%, resize to 160×224"]
-        V4["AUGMENTATION<br/>same transform on crop + valve mask"]
+        V2["PROCESSING<br/>cone mask, frames in 0–1, video mean/std"]
+        V3["AUGMENTATION on the full 0–1 frame<br/>same transform on frame + valve mask + box mask"]
+        V4["BOXING<br/>rectangle around the augmented TRUE box mask<br/>+20% margin, randomly moved/resized ±10%<br/>crop, resize to 160×224"]
+        V7["PROCESSING<br/>normalise with the video's mean/std"]
         V5["Valve U-Net<br/>output 1×160×224, each pixel = P(valve)"]
         V6["Loss: BCE or BCE + soft Dice<br/>whichever gives the higher validation median IoU"]
-        V1 --> V2 --> V3 --> V4 --> V5 --> V6
+        V1 --> V2 --> V3 --> V4 --> V7 --> V5 --> V6
     end
 
     F --> B1
@@ -136,24 +157,26 @@ flowchart TD
     classDef box fill:#d9f2e3,stroke:#3a9a5b,color:#000
     classDef aug fill:#fde7cf,stroke:#d98a2b,color:#000
     classDef unet fill:#ece0f8,stroke:#8a5cc2,color:#000
-    class B2,V2 proc
-    class B3,B5,B6,V3 box
-    class B4,V4 aug
+    class B2,B7,V2,V7 proc
+    class B3,B5,B6,V4 box
+    class B4,V3 aug
     class V5,V6 unet
 ```
 
-The valve model is trained on crops from the **true** box, moved and resized randomly by about ±10%. At test time the box comes from the box detector and won't be perfect, so the model has to cope with crops that aren't perfectly centred.
+The valve model is trained on crops around the **augmented true** box, moved and resized randomly by about ±10% *after* augmentation. Augmentation moves the box along with the frame, so without this jitter every crop would be perfectly centred. At test time the box comes from the box detector and won't be perfect, so the model has to cope with crops that aren't.
+
+**±10% is a starting value.** Once the box U-Net works, measure how far its boxes are off on held-out expert videos (centre and size), and set the jitter to match those errors. Also check what share of the valve pixels each crop keeps.
 
 ## 2. Predicting a test video (detail)
 
 ```mermaid
 flowchart TD
     TV["One test video<br/>H×W×T, e.g. 586×821×103"]
-    PR["PROCESSING<br/>cone mask, normalise per video<br/>same as training, nothing random"]
+    PR["PROCESSING<br/>cone mask, frames in 0–1, video mean/std<br/>same as training, nothing random"]
     TV --> PR
 
     subgraph S1["Step 1: find the box (once per video)"]
-        A1["Resize every frame to 256×256"]
+        A1["Resize every frame to 256×256, normalise"]
         A2["Box U-Net on every frame<br/>gives T maps of P(inside box)"]
         A3["Average the T maps<br/>threshold 0.5, keep the largest blob"]
         A4["Rectangle around the blob<br/>scale back to H×W, add 20% margin"]
@@ -161,7 +184,7 @@ flowchart TD
     end
 
     subgraph S2["Step 2: segment the valve (every frame t, no augmentation)"]
-        C1["Crop frame t to the predicted box<br/>resize to 160×224"]
+        C1["Crop frame t to the predicted box<br/>resize to 160×224, normalise"]
         C2["Valve U-Net gives a 160×224 map of P(valve)"]
         C1 --> C2
     end
@@ -228,10 +251,18 @@ flowchart TD
 
 | Use | Don't use |
 |---|---|
-| Rotation ±15°, zoom 0.9–1.1, shift up to about 10%, small shear, elastic deformation, brightness/contrast ±20% | **Left–right flip**: the mirror image of the mitral valve is roughly where the tricuspid valve sits, so the model would learn to segment the wrong valve. **Upside-down flip**: real scans never look like that. |
+| Rotation ±15°, zoom 0.9–1.1, shift up to about 10%, shear ±5°, deformation grid (random shifts on a 6×6 grid, std 2% of the frame size), depth gain ±30%, gain ×0.9–1.1, gamma 0.85–1.15 | **Left–right flip**: the mirror image of the mitral valve is roughly where the tricuspid valve sits, so the model would learn to segment the wrong valve. **Upside-down flip**: real scans never look like that. |
 
-- `torchvision.transforms.v2` handles a frame and its mask together if the mask is wrapped as `tv_tensors.Mask`. `v2.ElasticTransform` provides the elastic deformation.
-- **Check:** plot 20 augmented samples with the mask drawn on top. The mask must still sit exactly on the valve (or box), and stay 0/1.
+- **Call it as** `augment(frame, valve_mask, box_mask)` for the valve model (on the full frame, before cropping), and `augment(frame, box_mask)` for the box model (on the 256×256 frame). Frames must be in **0–1, before normalisation**.
+- **Then turn the box back into a rectangle** with `rect_mask(box_mask)`. Rotation and deformation tilt and bend the box, but the real boxes are always axis-aligned rectangles. The rectangle is the box U-Net's target and the area the valve crop is taken from.
+- **10% of calls skip augmentation entirely**, so the models also see untouched frames like the test frames. Without this, only about 1% of draws would come out untouched.
+- `torchvision.transforms.v2` applies one random transform to a frame and all its masks when they are passed in the same call, with the masks wrapped as `tv_tensors.Mask`. Masks are always resized with nearest-neighbour, so they stay 0/1.
+- **Elastic deformation is a hand-written deformation grid**, not `v2.ElasticTransform`. ElasticTransform's strength is in pixels, so the same setting is about 5× stronger on 112×112 amateur frames than on 600×800 expert frames, and strong settings smear the image. The grid's strength is a fraction of the frame size. See `augmentation/augment.ipynb`, section 5.
+- **Brightness by hand: depth ramp, gain and gamma**, on 0–1 frames before normalisation, clamped to 0–1. All three keep black at 0, so no cone mask is needed.
+  - **No additive shift:** it would skip the pixels that are exactly 0, about a quarter of the pixels inside the cone, and leave black patches in the blood pool.
+  - **Not on normalised frames:** there, a multiplication changes contrast instead of brightness (see [Why normalise after augmentation](#why-normalise-after-augmentation)).
+- **Check** (`augmentation/augment.ipynb`, section 9): plot augmented frames with the valve and box outlines on top, for an **expert and an amateur** frame, including the final 160×224 crop. The valve outline must still sit exactly on the valve, the valve must stay inside the box, and both masks must stay 0/1. On the 112×112 amateur frames the thin valve must still be *visible* after being enlarged about 4×, not just present in the mask.
+- **Speed:** full expert frames (about 600×800) are slower to augment than crops. The valve U-Net only uses 195 frames per epoch, so this is fine; for the box model, augment after resizing to 256×256.
 
 ## Choosing the loss
 
