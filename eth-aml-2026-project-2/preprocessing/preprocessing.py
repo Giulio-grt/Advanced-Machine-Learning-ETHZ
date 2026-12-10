@@ -17,6 +17,8 @@ import gzip
 import pickle
 from pathlib import Path
 
+import numpy as np
+
 
 def save_preprocessed_data(data, path):
     """Écrit un pickle gzip ; le fichier final apparaît après écriture complète."""
@@ -33,6 +35,22 @@ def load_preprocessed_data(path):
     """Charge la liste de vidéos produite par preProcessing.ipynb."""
     with gzip.open(Path(path), "rb") as file:
         return pickle.load(file)
+
+
+def prepare_full_size(item):
+    """Prétraitement pleine résolution pour le U-Net de valve (sans export).
+
+    item : une vidéo de train.pkl ou test.pkl, item["video"] en (H, W, T) uint8.
+    Retourne le masque du cône (H, W) booléen et stats = {"mean", "std"} en [0, 1],
+    avec les mêmes formules que preProcessing.ipynb. Les frames se chargent
+    ensuite une par une : item["video"][:, :, t] / 255 (déjà à 0 hors du cône).
+    """
+    video = item["video"]
+    cone = np.any(video > 0, axis=2)
+    inside = video[cone]
+    stats = {"mean": float(inside.mean() / 255.0),
+             "std": max(float(inside.std() / 255.0), 1e-6)}
+    return cone, stats
 
 
 def normalise(frame, stats, cone_mask):
