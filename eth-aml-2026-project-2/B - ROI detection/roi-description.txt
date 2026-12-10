@@ -1,0 +1,32 @@
+video_matrix.py turns each echo video into the form the
+factorization needs. A video of T frames, each h × w pixels,
+becomes a matrix X with one row per pixel (N = h·w rows) and one
+column per frame. Each row is then one pixel's brightness over
+time, so pixels that move together have similar rows. The
+function video_to_matrix also converts colour to grayscale and
+scales values to [0, 1], and matrix_to_video undoes the reshape
+exactly. Its built-in tests check the shapes, the pixel order
+and that the round trip returns the original video.
+
+factorization.py separates the slow, shared motion of the heart
+wall from the small, fast motion of the valve, following Section
+2.1 of the paper. The NeuMF model gives every pixel and every
+frame small embedding vectors. It combines them through a
+multiplicative branch (like classical NMF) and a small neural
+network (for the non-linear wall motion) to predict X̂.
+compute_sparse_signal trains this model by alternating updates
+of the networks and the embeddings, then trains a threshold
+network on the leftover X − X̂ that keeps only large deviations.
+The result is the sparse signal Ŝ, a video in which mainly the
+valve remains while the wall and the noise are mostly removed.
+
+unet.py finds the region of interest around the mitral valve.
+For each frame, the U-Net receives two channels, the raw frame
+and its Ŝ frame, and is trained on the experts' ROI masks using
+binary cross-entropy and early stopping. At prediction time,
+predict_roi averages the U-Net's per-frame maps, takes their
+centre and places a fixed-size window there (60 × 80 by default)
+ giving one ROI per video. crop_to_roi then cuts this window out
+ of the video and hands it to the valve-detection part of the
+ project. Augmentation is not done here; the videos arrive
+ already preprocessed and augmented.
