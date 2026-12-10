@@ -20,7 +20,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
-from factorization import compute_sparse_signal
+from roi_factorization import compute_sparse_signal
 
 
 # ======================================================================================
@@ -60,7 +60,7 @@ class UNet(nn.Module):
                                  for i in reversed(range(4))])
         self.dec = nn.ModuleList([ConvBlock(2 * c[i], c[i]) for i in reversed(range(4))])
 
-        # Output: 1x1 convolution to one channel (inside ROI vs outside)
+        # Output: 1x1 convolution to one channel (valve vs background)
         self.out = nn.Conv2d(c[0], 1, kernel_size=1)
 
     def forward(self, x):

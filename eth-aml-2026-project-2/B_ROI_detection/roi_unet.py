@@ -20,8 +20,6 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
-from factorization import compute_sparse_signal
-
 
 # ======================================================================================
 # Piece 5: the network
@@ -60,7 +58,7 @@ class UNet(nn.Module):
                                  for i in reversed(range(4))])
         self.dec = nn.ModuleList([ConvBlock(2 * c[i], c[i]) for i in reversed(range(4))])
 
-        # Output: 1x1 convolution to one channel (valve vs background)
+        # Output: 1x1 convolution to one channel (inside ROI vs outside)
         self.out = nn.Conv2d(c[0], 1, kernel_size=1)
 
     def forward(self, x):
@@ -210,6 +208,8 @@ def predict_roi(model, video, S_video=None, roi_size=(60, 80), device="cpu", bat
     returns : roi = (top, left, height, width), and the per-frame probability maps (T, H, W)
     """
     if S_video is None:
+        # Imported here so this module still loads while roi_factorization is unfinished
+        from roi_factorization import compute_sparse_signal
         S_video, _, _ = compute_sparse_signal(video, device=device)
     inputs = torch.from_numpy(make_inputs(video, S_video))
 
@@ -240,7 +240,7 @@ if __name__ == "__main__":
     masks = np.zeros((8, 32, 32), dtype=np.float32)
     masks[:, 10:18, 12:24] = 1
     model = train_unet(images[:6], masks[:6], images[6:], masks[6:],
-                       epochs=2, batch_size=4, verbose=False)
+                        epochs=2, batch_size=4, verbose=False)
 
     # Check 3: masks_to_roi finds the centre of a known rectangle
     roi = masks_to_roi(masks, roi_size=(8, 12))
